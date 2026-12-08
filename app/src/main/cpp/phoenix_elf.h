@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define PHOENIX_PLAN_MAGIC    0x584E4850u /* "PHNX" */
-#define PHOENIX_PLAN_VERSION  1u
+#define PHOENIX_PLAN_VERSION  2u
 #define PHOENIX_MAX_CODE_LEN  128u
 #define PHOENIX_EXPECT_LEN    16u
 
@@ -21,6 +21,7 @@ typedef struct {
     uint32_t version;
     uint32_t machine;
     uint32_t reserved;
+    char     target_lib[64];
 
     uint64_t access_va;
     uint32_t access_len;
@@ -45,9 +46,12 @@ typedef struct {
 
 /**
  * Resolves the Phoenix access evaluator and is_staff hook from an ELF64 image
- * of liblibdiscord_wasm_host.so (supports arm64-v8a and x86_64).
+ * of the Phoenix guest library: libapp.so (Discord 358207+) or
+ * liblibdiscord_wasm_host.so (<358207) on arm64-v8a and x86_64.
  *
- * Returns 0 on success, non-zero on error (writing a message to err if non-NULL).
+ * Returns 0 on success. If the access evaluator resolves but is_staff does not,
+ * returns 0 with out->staff_len == 0 and writes a diagnostic warning to err.
+ * Returns non-zero on failure (writing an error message to err if non-NULL).
  */
 int phoenix_resolve_elf(
     const uint8_t *data,

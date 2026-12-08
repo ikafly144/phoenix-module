@@ -16,6 +16,7 @@
 #define R_AARCH64_RELATIVE 1027u
 
 #define MAX_PT_LOADS 16
+#define MAX_RELA_SECS 8
 #define MAX_STR_HITS 32
 #define MAX_XREFS    128
 #define MAX_CALLS    256
@@ -25,6 +26,7 @@ typedef struct {
     uint64_t vaddr;
     uint64_t offset;
     uint64_t filesz;
+    int      executable;
 } pt_load_t;
 
 typedef struct {
@@ -44,8 +46,10 @@ typedef struct {
     size_t         load_count;
 
     elf_sec_t      rodata;
-    elf_sec_t      rela_dyn;
+    elf_sec_t      rela_secs[MAX_RELA_SECS];
+    size_t         rela_sec_count;
     elf_sec_t      eh_frame_hdr;
+    elf_sec_t      eh_frame;
     elf_sec_t      text;
 
     uint64_t      *sorted_starts;
@@ -192,6 +196,24 @@ static void func_bounds(const elf_view_t *e, uint64_t va, uint64_t *out_start, u
     }
     *out_start = get_start_at(e, lo);
     *out_end = (lo + 1 < e->starts_count) ? get_start_at(e, lo + 1) : (va + 0x1000u);
+
+    if (e->eh_frame.found && e->eh_frame_hdr.size >= 12 &&
+        read_u32(e->d + e->eh_frame_hdr.off) == 0x3b031b01u && e->starts_inplace) {
+        const uint8_t *tbl = e->d + e->eh_frame_hdr.off + 12;
+        uint64_t fde_addr = (uint64_t)((int64_t)e->eh_frame_hdr.addr + read_i32(tbl + lo * 8 + 4));
+        if (fde_addr >= e->eh_frame.addr &&
+            (fde_addr - e->eh_frame.addr) + 16 <= e->eh_frame.size) {
+            size_t fde_off = (size_t)(e->eh_frame.off + (fde_addr - e->eh_frame.addr));
+            if (fde_off + 16 <= e->size) {
+                uint32_t fde_size = read_u32(e->d + fde_off);
+                uint64_t init_loc = (uint64_t)((int64_t)(fde_addr + 8) + read_i32(e->d + fde_off + 8));
+                int32_t flen = read_i32(e->d + fde_off + 12);
+                if (fde_size >= 12 && init_loc == *out_start && flen > 0) {
+                    *out_end = *out_start + (uint64_t)flen;
+                }
+            }
+        }
+    }
 }
 
 static size_t find_str_in_rodata(const elf_view_t *e, const char *needle, size_t needle_len, uint64_t *out, size_t max_out) {
@@ -231,9 +253,9 @@ static int64_t read_sleb128(const uint8_t *d, size_t end, size_t *p) {
 
 typedef void (*reloc_visitor_fn)(uint64_t slot, uint64_t target, void *ctx);
 
-static void iterate_relocs(const elf_view_t *e, reloc_visitor_fn cb, void *ctx) {
-    size_t off = (size_t)e->rela_dyn.off;
-    size_t size = (size_t)e->rela_dyn.size;
+static void iterate_relocs_sec(const elf_view_t *e, const elf_sec_t *sec, reloc_visitor_fn cb, void *ctx) {
+    size_t off = (size_t)sec->off;
+    size_t size = (size_t)sec->size;
     size_t end = off + size;
     const uint8_t *d = e->d;
 
@@ -276,6 +298,12 @@ static void iterate_relocs(const elf_view_t *e, reloc_visitor_fn cb, void *ctx) 
     }
 }
 
+static void iterate_relocs(const elf_view_t *e, reloc_visitor_fn cb, void *ctx) {
+    for (size_t i = 0; i < e->rela_sec_count; i++) {
+        iterate_relocs_sec(e, &e->rela_secs[i], cb, ctx);
+    }
+}
+
 typedef struct {
     const elf_view_t *e;
     const uint64_t   *exp_strs;
@@ -285,6 +313,7 @@ typedef struct {
 } exp_slot_ctx_t;
 
 static void visit_exp_slots(uint64_t slot, uint64_t target, void *vctx) {
+    if ((slot & 7u) != 0) return;
     exp_slot_ctx_t *ctx = (exp_slot_ctx_t *)vctx;
     for (size_t i = 0; i < ctx->exp_str_count; i++) {
         if (target == ctx->exp_strs[i]) {
@@ -543,52 +572,101 @@ static int resolve_arm64_is_staff(
         return -1;
     }
 
-    int has_key = 0, has_base = 0, has_tags = 0;
+    int has_key = 0, has_tags = 0;
     uint64_t key = 0;
-    uint32_t base = 0;
     uint32_t tag_reg = 0, val_reg = 0;
+    uint8_t tag_is_byte = 0;
+    uint32_t reg_base[32] = {0};
     uint32_t loads[32] = {0};
     uint8_t has_load[32] = {0};
+    uint8_t load_is_byte[32] = {0};
 
     for (size_t i = 0; i < ins_count; i++) {
         uint64_t pc = pcs[i];
         uint32_t w = words[i];
-        if ((w & 0x9f00001fu) == 0x90000001u && i + 1 < ins_count) {
-            uint32_t n = words[i + 1];
-            if ((n & 0xffc003ffu) == 0x91000021u) {
-                int64_t imm = (int64_t)(((w >> 29) & 3u) | (((w >> 5) & 0x7ffffu) << 2));
-                if (imm & (1LL << 20)) imm -= (1LL << 21);
-                key = (pc & ~0xfffULL) + (uint64_t)(imm * 4096) + ((n >> 10) & 0xfffu);
-                has_key = 1;
+        if ((w & 0x9f00001fu) == 0x90000001u) {
+            for (size_t k = 1; k <= 4 && i + k < ins_count; k++) {
+                uint32_t n = words[i + k];
+                if ((n & 0x9f00001fu) == 0x90000001u) break;
+                if ((n & 0xffc003ffu) == 0x91000021u) {
+                    int64_t imm = (int64_t)(((w >> 29) & 3u) | (((w >> 5) & 0x7ffffu) << 2));
+                    if (imm & (1LL << 20)) imm -= (1LL << 21);
+                    key = (pc & ~0xfffULL) + (uint64_t)(imm * 4096) + ((n >> 10) & 0xfffu);
+                    has_key = 1;
+                    break;
+                }
             }
         }
-        if ((w & 0xffc00000u) == 0x91400000u && (w & 31u) == ((w >> 5) & 31u)) {
-            base = ((w >> 10) & 0xfffu) * 4096u;
-            has_base = 1;
+        if ((w & 0x9f000000u) == 0x90000000u) {
+            uint32_t rd = w & 31u;
+            if (rd != 31u) reg_base[rd] = 0;
+        } else if ((w & 0xffc00000u) == 0x91400000u) {
+            uint32_t rd = w & 31u;
+            uint32_t rn = (w >> 5) & 31u;
+            if (rd != 31u && rn != 31u) {
+                reg_base[rd] = reg_base[rn] + (((w >> 10) & 0xfffu) << 12);
+            }
+        } else if ((w & 0xffc00000u) == 0x91000000u) {
+            uint32_t rd = w & 31u;
+            uint32_t rn = (w >> 5) & 31u;
+            if (rd != 31u) {
+                reg_base[rd] = (rn == 31u) ? 0u : (reg_base[rn] + ((w >> 10) & 0xfffu));
+            }
+        } else if ((w & 0xffe0ffe0u) == 0xaa0003e0u) {
+            uint32_t rd = w & 31u;
+            uint32_t rm = (w >> 16) & 31u;
+            if (rd != 31u) {
+                reg_base[rd] = (rm == 31u) ? 0u : reg_base[rm];
+            }
+        } else if ((w & 0xffc00000u) == 0xf9400000u) {
+            uint32_t rt = w & 31u;
+            if (rt != 31u) reg_base[rt] = 0;
         }
         if ((w & 0xffc00000u) == 0xb9400000u) {
-            uint32_t reg = w & 31u;
-            loads[reg] = ((w >> 10) & 0xfffu) * 4u;
-            has_load[reg] = 1;
+            uint32_t rt = w & 31u;
+            uint32_t rn = (w >> 5) & 31u;
+            if (rt != 31u && rn != 31u) {
+                loads[rt] = reg_base[rn] + ((w >> 10) & 0xfffu) * 4u;
+                has_load[rt] = 1;
+                load_is_byte[rt] = 0;
+            }
+        } else if ((w & 0xffc00000u) == 0x39400000u) {
+            uint32_t rt = w & 31u;
+            uint32_t rn = (w >> 5) & 31u;
+            if (rt != 31u && rn != 31u) {
+                loads[rt] = reg_base[rn] + ((w >> 10) & 0xfffu);
+                has_load[rt] = 1;
+                load_is_byte[rt] = 1;
+            }
         }
-        if ((w & 0xfffffc1fu) == 0x7100001fu && has_load[(w >> 5) & 31u] && i + 1 < ins_count) {
+        if ((w & 0xfffffc1fu) == 0x7100001fu && i + 1 < ins_count) {
+            uint32_t t_reg = (w >> 5) & 31u;
             uint32_t n = words[i + 1];
-            if ((n & 0xfffffc00u) == 0x1a9f1000u && has_load[(n >> 5) & 31u]) {
-                tag_reg = (w >> 5) & 31u;
-                val_reg = (n >> 5) & 31u;
+            uint32_t v_reg = 31u;
+            if ((n & 0xfffffc00u) == 0x1a9f1000u) {
+                v_reg = (n >> 5) & 31u;
+            } else if ((n & 0xffe0ffe0u) == 0x1a8003e0u) {
+                v_reg = (n >> 16) & 31u;
+            }
+            if (t_reg != 31u && v_reg != 31u &&
+                has_load[t_reg] && has_load[v_reg] &&
+                loads[v_reg] > loads[t_reg]) {
+                tag_reg = t_reg;
+                val_reg = v_reg;
+                tag_is_byte = load_is_byte[t_reg];
                 has_tags = 1;
             }
         }
     }
 
-    if (!has_key || !has_base || !has_tags) {
-        set_err(err, err_len, "is_staff (arm64): shape not recognised (key=%d base=%d tags=%d)",
-                has_key, has_base, has_tags);
+    if (!has_key || !has_tags) {
+        set_err(err, err_len, "is_staff (arm64): shape not recognised (key=%d tags=%d)",
+                has_key, has_tags);
         return -1;
     }
 
-    uint32_t tag_off = base + loads[tag_reg];
-    uint32_t val_off = base + loads[val_reg];
+    uint32_t tag_off = loads[tag_reg];
+    uint32_t val_off = loads[val_reg];
     uint32_t movz_tag = 0, movz_val = 0;
     if (enc_arm64_movz(10, tag_off, &movz_tag) != 0 || enc_arm64_movz(10, val_off, &movz_val) != 0) {
         set_err(err, err_len, "is_staff (arm64): flag_override offset too large (tag=0x%x val=0x%x)", tag_off, val_off);
@@ -607,7 +685,7 @@ static int resolve_arm64_is_staff(
         0xb4000000u | (8u << 5) | 9u,                     /* cbz x9, +32 (-> mov x0, sp) */
         movz_tag,                                         /* mov x10, #TAG */
         0x5280002bu,                                      /* mov w11, #1 */
-        0x382a692bu,                                      /* strb w11, [x9, x10] */
+        tag_is_byte ? 0x382a692bu : 0xb82a692bu,          /* strb/str w11, [x9, x10] */
         movz_val,                                         /* mov x10, #VAL */
         0xb86a692bu,                                      /* ldr w11, [x9, x10] */
         0x3200016bu,                                      /* orr w11, w11, #1 */
@@ -1192,6 +1270,7 @@ int phoenix_resolve_elf(
         const uint8_t *ph = data + phoff + (size_t)i * phentsize;
         if (read_u32(ph) == 1u) { /* PT_LOAD */
             if (e.load_count < MAX_PT_LOADS) {
+                e.loads[e.load_count].executable = (read_u32(ph + 4) & 1u) != 0;
                 e.loads[e.load_count].offset = read_u64(ph + 8);
                 e.loads[e.load_count].vaddr = read_u64(ph + 16);
                 e.loads[e.load_count].filesz = read_u64(ph + 32);
@@ -1211,10 +1290,18 @@ int phoenix_resolve_elf(
     for (uint16_t i = 0; i < shnum; i++) {
         const uint8_t *sh = data + shoff + (size_t)i * shentsize;
         uint32_t name_idx = read_u32(sh);
+        uint32_t s_type = read_u32(sh + 4);
+        uint64_t s_flags = read_u64(sh + 8);
         uint64_t s_addr = read_u64(sh + 16);
         uint64_t s_off = read_u64(sh + 24);
         uint64_t s_size = read_u64(sh + 32);
         if (name_idx >= shstr_size || s_off + s_size > size) continue;
+
+        if ((s_type == 4u || s_type == 0x60000002u) && (s_flags & 2u) != 0 && s_size > 0) {
+            if (e.rela_sec_count < MAX_RELA_SECS) {
+                e.rela_secs[e.rela_sec_count++] = (elf_sec_t){ s_addr, s_off, s_size, 1 };
+            }
+        }
 
         const char *sname = (const char *)(data + shstr_off + name_idx);
         size_t max_nlen = (size_t)(shstr_size - name_idx);
@@ -1222,18 +1309,18 @@ int phoenix_resolve_elf(
 
         if (strcmp(sname, ".rodata") == 0) {
             e.rodata = (elf_sec_t){ s_addr, s_off, s_size, 1 };
-        } else if (strcmp(sname, ".rela.dyn") == 0) {
-            e.rela_dyn = (elf_sec_t){ s_addr, s_off, s_size, 1 };
         } else if (strcmp(sname, ".eh_frame_hdr") == 0) {
             e.eh_frame_hdr = (elf_sec_t){ s_addr, s_off, s_size, 1 };
+        } else if (strcmp(sname, ".eh_frame") == 0) {
+            e.eh_frame = (elf_sec_t){ s_addr, s_off, s_size, 1 };
         } else if (strcmp(sname, ".text") == 0) {
             e.text = (elf_sec_t){ s_addr, s_off, s_size, 1 };
         }
     }
 
-    if (!e.rodata.found || !e.rela_dyn.found || !e.eh_frame_hdr.found || !e.text.found) {
-        set_err(err, err_len, "missing required ELF sections (.rodata=%d .rela.dyn=%d .eh_frame_hdr=%d .text=%d)",
-                e.rodata.found, e.rela_dyn.found, e.eh_frame_hdr.found, e.text.found);
+    if (!e.rodata.found || !e.eh_frame_hdr.found || !e.text.found) {
+        set_err(err, err_len, "missing required ELF sections (.rodata=%d .eh_frame_hdr=%d .text=%d)",
+                e.rodata.found, e.eh_frame_hdr.found, e.text.found);
         return -1;
     }
 
@@ -1248,7 +1335,7 @@ int phoenix_resolve_elf(
     uint64_t env_strs[MAX_STR_HITS];
     size_t env_str_count = find_str_in_rodata(&e, DEV_ENV_STR, DEV_ENV_LEN, env_strs, MAX_STR_HITS);
 
-    if (exp_str_count == 0 || row_str_count == 0 || env_str_count == 0) {
+    if (exp_str_count == 0) {
         free(e.sorted_starts);
         set_err(err, err_len, "anchor strings not found in .rodata (exp=%zu row=%zu env=%zu)",
                 exp_str_count, row_str_count, env_str_count);
@@ -1260,11 +1347,35 @@ int phoenix_resolve_elf(
     slot_ctx.e = &e;
     slot_ctx.exp_strs = exp_strs;
     slot_ctx.exp_str_count = exp_str_count;
+
+    for (size_t seg_i = 0; seg_i < e.load_count; seg_i++) {
+        if (e.loads[seg_i].executable || e.loads[seg_i].filesz < 16) continue;
+        uint64_t seg_vaddr = e.loads[seg_i].vaddr;
+        uint64_t seg_off = e.loads[seg_i].offset;
+        uint64_t seg_filesz = e.loads[seg_i].filesz;
+        if (seg_off + seg_filesz > size) continue;
+        uint64_t align_delta = (8u - (seg_vaddr & 7u)) & 7u;
+        for (uint64_t pos = align_delta; pos + 16 <= seg_filesz; pos += 8) {
+            uint64_t foff = seg_off + pos;
+            if (read_u64(data + foff + 8) != EXPERIMENT_LEN) continue;
+            uint64_t ptr = read_u64(data + foff);
+            for (size_t j = 0; j < exp_str_count; j++) {
+                if (ptr == exp_strs[j]) {
+                    if (slot_ctx.slot_count < MAX_STR_HITS) {
+                        slot_ctx.slots[slot_ctx.slot_count++] = seg_vaddr + pos;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     iterate_relocs(&e, visit_exp_slots, &slot_ctx);
+    slot_ctx.slot_count = unique_u64(slot_ctx.slots, slot_ctx.slot_count);
 
     if (slot_ctx.slot_count == 0) {
         free(e.sorted_starts);
-        set_err(err, err_len, "experiment table slot not found in .rela.dyn");
+        set_err(err, err_len, "experiment table slot not found in data segments or relocations");
         return -1;
     }
 
@@ -1323,13 +1434,32 @@ int phoenix_resolve_elf(
         memcpy(out->access_code, x86_ret_true, sizeof(x86_ret_true));
     }
 
-    int rc;
-    if (e.machine == PHOENIX_EM_AARCH64) {
-        rc = resolve_arm64_is_staff(&e, &xc, out, err, err_len);
+    if (row_str_count > 0 && env_str_count > 0) {
+        char staff_err[256] = {0};
+        int staff_rc = (e.machine == PHOENIX_EM_AARCH64)
+            ? resolve_arm64_is_staff(&e, &xc, out, staff_err, sizeof(staff_err))
+            : resolve_x86_is_staff(&e, &xc, out, staff_err, sizeof(staff_err));
+        if (staff_rc != 0) {
+            out->staff_va = 0;
+            out->staff_size = 0;
+            out->staff_key = 0;
+            out->staff_read = 0;
+            out->staff_drop = 0;
+            out->staff_read_got = 0;
+            out->staff_drop_got = 0;
+            out->staff_tag_off = 0;
+            out->staff_val_off = 0;
+            out->staff_len = 0;
+            out->staff_exp_len = 0;
+            memset(out->staff_code, 0, sizeof(out->staff_code));
+            memset(out->staff_expect, 0, sizeof(out->staff_expect));
+            set_err(err, err_len, "warning: %s", staff_err);
+        }
     } else {
-        rc = resolve_x86_is_staff(&e, &xc, out, err, err_len);
+        set_err(err, err_len, "warning: is_staff anchor strings missing (row=%zu env=%zu)",
+                row_str_count, env_str_count);
     }
 
     free(e.sorted_starts);
-    return rc;
+    return 0;
 }
